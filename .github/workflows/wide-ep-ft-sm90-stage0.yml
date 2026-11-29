@@ -16,6 +16,11 @@
 name: Wide-EP FT SM90 Stage 0
 
 on:
+  push:
+    branches:
+      - tensortllm-wide-ep-ft-m1
+    paths:
+      - .github/workflows/wide-ep-ft-sm90-stage0.yml
   workflow_dispatch:
     inputs:
       source_sha:
@@ -28,7 +33,7 @@ permissions:
   packages: write
 
 concurrency:
-  group: wide-ep-ft-sm90-stage0-${{ inputs.source_sha }}
+  group: wide-ep-ft-sm90-stage0-${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
   cancel-in-progress: false
 
 jobs:
@@ -45,7 +50,7 @@ jobs:
       - name: Check out pinned source
         uses: actions/checkout@v6
         with:
-          ref: ${{ inputs.source_sha }}
+          ref: ${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
           fetch-depth: 0
           submodules: recursive
           lfs: true
@@ -54,7 +59,7 @@ jobs:
         id: source
         shell: bash
         env:
-          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
         run: |
           set -euo pipefail
           requested=$REQUESTED_SOURCE_SHA
