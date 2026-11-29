@@ -1,0 +1,193 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Wide-EP FT SM100 ARM64 Stage 0
+
+on:
+  push:
+    branches:
+      - tensortllm-wide-ep-ft-m1
+    paths:
+      - .github/workflows/wide-ep-ft-sm100-arm64-stage0.yml
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact Wide-EP fault-tolerance source SHA to build
+        required: true
+        default: d93f07bc00a17aaa6f089f44b2c9960b195d975f
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: wide-ep-ft-sm100-arm64-stage0-${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    name: Build SM100 ARM64 image and run Stage 0
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 360
+    env:
+      BASE_IMAGE: nvcr.io/nvidia/pytorch
+      BASE_TAG: 26.09-py3
+      CUDA_ARCHITECTURES: '100'
+
+    steps:
+      - name: Check out pinned source
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
+          fetch-depth: 0
+          submodules: recursive
+          lfs: true
+
+      - name: Verify source and define image
+        id: source
+        shell: bash
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
+        run: |
+          set -euo pipefail
+          requested=$REQUESTED_SOURCE_SHA
+          actual=$(git rev-parse HEAD)
+          if [[ ! "$requested" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full 40-character lowercase commit SHA" >&2
+            exit 1
+          fi
+          if [[ "$actual" != "$requested" ]]; then
+            echo "Checked out $actual instead of requested source $requested" >&2
+            exit 1
+          fi
+
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          short_sha=${actual:0:12}
+          version=$(python3 -c 'from pathlib import Path; scope = {}; exec(Path("tensorrt_llm/version.py").read_text(), scope); print(scope["__version__"])')
+          image="ghcr.io/${owner}/tensorrt-llm-wide-ep-ft-sm100-arm64:source-${short_sha}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+
+          echo "sha=$actual" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
+          docker system df
+          df -h /
+          free -h
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Resolve immutable base-image digest
+        id: base
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(docker buildx imagetools inspect "${BASE_IMAGE}:${BASE_TAG}" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          test -n "$digest"
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          echo "Resolved ${BASE_IMAGE}:${BASE_TAG} to $digest"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish runnable SM100 ARM64 image without a GPU
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.multi
+          target: release
+          platforms: linux/arm64
+          push: true
+          pull: true
+          tags: ${{ steps.source.outputs.image }}
+          build-args: |
+            BUILD_WHEEL_ARGS=--clean --cuda_architectures ${{ env.CUDA_ARCHITECTURES }} --job_count 2
+            GIT_COMMIT=${{ steps.source.outputs.sha }}
+            TRT_LLM_VER=${{ steps.source.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ steps.source.outputs.sha }}
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ steps.source.outputs.version }}
+            com.nvidia.trtllm.cuda-architectures=${{ env.CUDA_ARCHITECTURES }}
+            com.nvidia.trtllm.build-job-count=2
+            com.nvidia.trtllm.base-image=${{ env.BASE_IMAGE }}:${{ env.BASE_TAG }}
+            com.nvidia.trtllm.base-image-digest=${{ steps.base.outputs.digest }}
+            com.nvidia.trtllm.workflow-sha=${{ github.sha }}
+          secrets: |
+            github_clone_token=${{ github.token }}
+          cache-from: type=gha,scope=wide-ep-ft-sm100-arm64
+          cache-to: type=gha,mode=max,scope=wide-ep-ft-sm100-arm64
+
+      - name: Record published image provenance
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/wide-ep-ft-sm100-arm64"
+          mkdir -p "$artifact_dir"
+          image='${{ steps.source.outputs.image }}'
+          digest=$(docker buildx imagetools inspect "$image" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          test -n "$digest"
+          {
+            echo "source_sha=${{ steps.source.outputs.sha }}"
+            echo "workflow_sha=${{ github.sha }}"
+            echo "workflow_run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "image=$image"
+            echo "image_digest=${image}@${digest}"
+            echo "base_image=${BASE_IMAGE}:${BASE_TAG}"
+            echo "base_digest=${{ steps.base.outputs.digest }}"
+            echo "platform=linux/arm64"
+            echo "cuda_architectures=${CUDA_ARCHITECTURES}"
+            echo "tensorrt_llm_version=${{ steps.source.outputs.version }}"
+          } | tee "$artifact_dir/image-provenance.env"
+
+      - name: Run no-GPU Stage 0 suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/wide-ep-ft-sm100-arm64"
+          docker pull '${{ steps.source.outputs.image }}'
+          docker run --rm \
+            --entrypoint bash \
+            --volume "$GITHUB_WORKSPACE/tests:/workspace/tests:ro" \
+            --volume "$GITHUB_WORKSPACE/pyproject.toml:/workspace/pyproject.toml:ro" \
+            --volume "$artifact_dir:/artifacts" \
+            --workdir /workspace \
+            '${{ steps.source.outputs.image }}' \
+            -lc 'set -euo pipefail
+              python3 -m pip install \
+                "pytest>=8.4,<9.1" \
+                pytest-asyncio \
+                pytest-env \
+                pytest-mock \
+                pytest-timeout==2.4.0 \
+                pyyaml
+              python3 -m pytest -q \
+                tests/unittest/llmapi/test_wide_ep_fault_tolerance_args.py \
+                tests/unittest/_torch/distributed/test_membership.py \
+                tests/unittest/_torch/pyexecutor/test_rank_failure_recovery.py \
+                tests/unittest/llmapi/test_node_supervisor.py \
+                tests/unittest/serve/test_fault_tolerance_health.py \
+                2>&1 | tee /artifacts/stage0.log'
+
+      - name: Upload logs and provenance
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: wide-ep-ft-sm100-arm64-${{ steps.source.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wide-ep-ft-sm100-arm64
+          if-no-files-found: warn
+          retention-days: 30

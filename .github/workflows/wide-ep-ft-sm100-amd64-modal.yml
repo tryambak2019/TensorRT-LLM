@@ -1,0 +1,107 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Wide-EP FT SM100 AMD64 Modal
+
+on:
+  push:
+    branches:
+      - tensortllm-wide-ep-ft-m1
+    paths:
+      - .github/scripts/build_sm100_modal.py
+      - .github/workflows/wide-ep-ft-sm100-amd64-modal.yml
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact Wide-EP fault-tolerance source SHA to build
+        required: true
+        default: d93f07bc00a17aaa6f089f44b2c9960b195d975f
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: wide-ep-ft-sm100-amd64-modal-${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    name: Build SM100 AMD64 image on Modal CPU
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out workflow source
+        uses: actions/checkout@v6
+
+      - name: Define immutable build inputs
+        id: source
+        shell: bash
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha || 'd93f07bc00a17aaa6f089f44b2c9960b195d975f' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$REQUESTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full 40-character lowercase commit SHA" >&2
+            exit 1
+          fi
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          short_sha=${REQUESTED_SOURCE_SHA:0:12}
+          image="ghcr.io/${owner}/tensorrt-llm-wide-ep-ft-sm100-amd64:source-${short_sha}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+          echo "sha=$REQUESTED_SOURCE_SHA" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Modal client
+        shell: bash
+        run: python3 -m pip install --disable-pip-version-check 'modal==1.6.4'
+
+      - name: Build, publish, and run Stage 0 in CPU-only Modal VM
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          IMAGE_NAME: ${{ steps.source.outputs.image }}
+          MODAL_BUILD_LOG: ${{ runner.temp }}/wide-ep-ft-sm100-amd64/modal-build.log
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          SOURCE_SHA: ${{ steps.source.outputs.sha }}
+          SOURCE_URL: https://github.com/${{ github.repository }}
+          WORKFLOW_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$MODAL_BUILD_LOG")"
+          python3 .github/scripts/build_sm100_modal.py
+
+      - name: Record provenance
+        if: always()
+        shell: bash
+        env:
+          BUILD_LOG: ${{ runner.temp }}/wide-ep-ft-sm100-amd64/modal-build.log
+        run: |
+          set -euo pipefail
+          provenance="${{ runner.temp }}/wide-ep-ft-sm100-amd64/image-provenance.env"
+          mkdir -p "$(dirname "$provenance")"
+          {
+            echo "source_sha=${{ steps.source.outputs.sha }}"
+            echo "workflow_sha=${{ github.sha }}"
+            echo "workflow_run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "image=${{ steps.source.outputs.image }}"
+            echo "platform=linux/amd64"
+            echo "cuda_architectures=100"
+            echo "build_compute=modal-cpu-8"
+            echo "build_memory_mib=65536"
+            if [[ -f "$BUILD_LOG" ]]; then
+              grep '^MODAL_IMAGE_DIGEST=' "$BUILD_LOG" | tail -1 || true
+              grep '^MODAL_BASE_DIGEST=' "$BUILD_LOG" | tail -1 || true
+            fi
+          } | tee "$provenance"
+
+      - name: Upload logs and provenance
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: wide-ep-ft-sm100-amd64-${{ steps.source.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wide-ep-ft-sm100-amd64
+          if-no-files-found: warn
+          retention-days: 30
