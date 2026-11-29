@@ -1,0 +1,17 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+FROM scratch
+
+ARG CUDA_ARCHITECTURES
+ARG DEVEL_IMAGE_DIGEST
+ARG SOURCE_SHA
+ARG TRT_LLM_VER
+
+LABEL org.opencontainers.image.revision=${SOURCE_SHA} \
+      org.opencontainers.image.version=${TRT_LLM_VER} \
+      com.nvidia.trtllm.artifact-kind="prebuilt-wheel" \
+      com.nvidia.trtllm.cuda-architectures=${CUDA_ARCHITECTURES} \
+      com.nvidia.trtllm.devel-image-digest=${DEVEL_IMAGE_DIGEST}
+
+COPY wheel/ /src/tensorrt_llm/build/

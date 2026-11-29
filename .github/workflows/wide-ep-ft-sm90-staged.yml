@@ -1,0 +1,376 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: Wide-EP FT SM90 Staged Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact Wide-EP fault-tolerance product source SHA
+        required: true
+        default: d93f07bc00a17aaa6f089f44b2c9960b195d975f
+      source_ref:
+        description: Upstream pull-request ref containing the product source
+        required: true
+        default: refs/pull/22731/head
+      confirm_modal_cpu_spend:
+        description: Type RUN_MODAL_CPU to authorize one bounded CPU-only compile attempt
+        required: true
+        default: DO_NOT_RUN
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: wide-ep-ft-sm90-staged-${{ inputs.source_sha }}
+  cancel-in-progress: false
+
+env:
+  BASE_IMAGE: nvcr.io/nvidia/pytorch
+  BASE_TAG: 26.09-py3
+  BUILD_PROTOCOL_VERSION: '1'
+  CUDA_ARCHITECTURES: '90'
+  MODAL_VOLUME: tensortllm-wide-ep-build-cache-v2
+
+jobs:
+  build-devel:
+    name: Build reusable AMD64 development image
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    outputs:
+      devel_image: ${{ steps.identity.outputs.devel_image }}
+      devel_digest: ${{ steps.devel.outputs.digest }}
+      owner: ${{ steps.identity.outputs.owner }}
+      short_sha: ${{ steps.identity.outputs.short_sha }}
+      version: ${{ steps.identity.outputs.version }}
+
+    steps:
+      - name: Require explicit paid-compute confirmation
+        shell: bash
+        env:
+          CONFIRMATION: ${{ inputs.confirm_modal_cpu_spend }}
+          REQUESTED_SOURCE_REF: ${{ inputs.source_ref }}
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          if [[ "$CONFIRMATION" != RUN_MODAL_CPU ]]; then
+            echo "Paid Modal CPU work was not explicitly authorized." >&2
+            exit 1
+          fi
+          if [[ ! "$REQUESTED_SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "source_sha must be a full lowercase commit SHA" >&2
+            exit 1
+          fi
+          if [[ ! "$REQUESTED_SOURCE_REF" =~ ^refs/pull/[1-9][0-9]*/head$ ]]; then
+            echo "source_ref must be a pull-request head ref" >&2
+            exit 1
+          fi
+
+      - name: Check out pinned product source
+        uses: actions/checkout@v6
+        with:
+          repository: NVIDIA/TensorRT-LLM
+          ref: ${{ inputs.source_ref }}
+          fetch-depth: 1
+          submodules: recursive
+          lfs: true
+
+      - name: Verify source and define development image
+        id: identity
+        shell: bash
+        env:
+          REQUESTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          actual=$(git rev-parse HEAD)
+          if [[ "$actual" != "$REQUESTED_SOURCE_SHA" ]]; then
+            echo "Checked out $actual instead of $REQUESTED_SOURCE_SHA" >&2
+            exit 1
+          fi
+
+          owner=$(printf '%s' '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')
+          short_sha=${actual:0:12}
+          version=$(python3 -c 'from pathlib import Path; scope = {}; exec(Path("tensorrt_llm/version.py").read_text(), scope); print(scope["__version__"])')
+          devel_image="ghcr.io/${owner}/tensorrt-llm-wide-ep-ft-devel-amd64:source-${short_sha}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$short_sha" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "devel_image=$devel_image" >> "$GITHUB_OUTPUT"
+
+      - name: Reclaim runner disk space
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          docker system df
+          df -h /
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Build and publish reusable development image
+        id: devel
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.multi
+          target: devel
+          platforms: linux/amd64
+          push: true
+          pull: true
+          tags: ${{ steps.identity.outputs.devel_image }}
+          build-args: |
+            GIT_COMMIT=${{ inputs.source_sha }}
+            TRT_LLM_VER=${{ steps.identity.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.source=https://github.com/NVIDIA/TensorRT-LLM
+            org.opencontainers.image.version=${{ steps.identity.outputs.version }}
+            com.nvidia.trtllm.artifact-kind=devel
+            com.nvidia.trtllm.platform=linux/amd64
+          secrets: |
+            github_clone_token=${{ github.token }}
+          cache-from: type=gha,scope=wide-ep-ft-devel-amd64
+          cache-to: type=gha,mode=max,scope=wide-ep-ft-devel-amd64
+
+  compile-package-test:
+    name: Compile cached wheel, package image, and run Stage 0
+    needs: build-devel
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Check out workflow implementation
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Verify workflow checkout preserves pinned product source
+        shell: bash
+        env:
+          PRODUCT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          git cat-file -e "${PRODUCT_SOURCE_SHA}^{commit}"
+          if ! git diff --quiet "$PRODUCT_SOURCE_SHA" -- . \
+              ':(exclude).github' \
+              ':(exclude)docker/Dockerfile.multi'; then
+            echo "Workflow branch contains product changes beyond the pinned source." >&2
+            git diff --stat "$PRODUCT_SOURCE_SHA" -- . \
+              ':(exclude).github' \
+              ':(exclude)docker/Dockerfile.multi'
+            exit 1
+          fi
+
+      - name: Define deterministic build identity
+        id: identity
+        shell: bash
+        env:
+          DEVEL_DIGEST: ${{ needs.build-devel.outputs.devel_digest }}
+          PRODUCT_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          identity=$(printf '%s\n' \
+            "protocol=${BUILD_PROTOCOL_VERSION}" \
+            "source=${PRODUCT_SOURCE_SHA}" \
+            "platform=linux/amd64" \
+            "cuda=${CUDA_ARCHITECTURES}" \
+            "devel=${DEVEL_DIGEST}")
+          digest=$(printf '%s' "$identity" | sha256sum | awk '{print $1}')
+          build_key="sm90-amd64-${digest}"
+          wheel_image="ghcr.io/${{ needs.build-devel.outputs.owner }}/tensorrt-llm-wide-ep-ft-wheel-sm90-amd64:source-${{ needs.build-devel.outputs.short_sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+          runtime_image="ghcr.io/${{ needs.build-devel.outputs.owner }}/tensorrt-llm-wide-ep-ft-sm90:source-${{ needs.build-devel.outputs.short_sha }}-run-${{ github.run_id }}-${{ github.run_attempt }}"
+
+          echo "build_key=$build_key" >> "$GITHUB_OUTPUT"
+          echo "wheel_image=$wheel_image" >> "$GITHUB_OUTPUT"
+          echo "runtime_image=$runtime_image" >> "$GITHUB_OUTPUT"
+
+      - name: Install pinned Modal client
+        shell: bash
+        run: python3 -m pip install --disable-pip-version-check 'modal==1.6.4'
+
+      - name: Compile or resume SM90 wheel on bounded Modal CPU
+        shell: bash
+        env:
+          DEVEL_IMAGE: ${{ needs.build-devel.outputs.devel_image }}@${{ needs.build-devel.outputs.devel_digest }}
+          GITHUB_TOKEN: ${{ github.token }}
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/wide-ep-ft-sm90-staged"
+          modal run .github/scripts/build_sm90_wheel_modal.py \
+            --source-sha '${{ inputs.source_sha }}' \
+            --source-ref '${{ inputs.source_ref }}' \
+            --build-key '${{ steps.identity.outputs.build_key }}' \
+            2>&1 | tee "$RUNNER_TEMP/wide-ep-ft-sm90-staged/modal-compile.log"
+
+      - name: Download completed wheel from persistent Modal Volume
+        shell: bash
+        env:
+          MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
+          MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+        run: |
+          set -euo pipefail
+          destination="$RUNNER_TEMP/wide-ep-ft-sm90-staged/wheel"
+          mkdir -p "$destination"
+          modal volume get "$MODAL_VOLUME" \
+            "artifacts/${{ steps.identity.outputs.build_key }}" \
+            "$destination"
+
+      - name: Verify wheel provenance and checksum
+        shell: bash
+        env:
+          EXPECTED_BUILD_KEY: ${{ steps.identity.outputs.build_key }}
+          EXPECTED_DEVEL_IMAGE: ${{ needs.build-devel.outputs.devel_image }}@${{ needs.build-devel.outputs.devel_digest }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          wheel_dir="$RUNNER_TEMP/wide-ep-ft-sm90-staged/wheel"
+          provenance=$(find "$wheel_dir" -type f -name provenance.env -print -quit)
+          complete=$(find "$wheel_dir" -type f -name COMPLETE -print -quit)
+          test -n "$provenance"
+          test -n "$complete"
+          grep -Fx "build_key=$EXPECTED_BUILD_KEY" "$provenance"
+          grep -Fx "source_sha=$EXPECTED_SOURCE_SHA" "$provenance"
+          grep -Fx "devel_image=$EXPECTED_DEVEL_IMAGE" "$provenance"
+          grep -Fx 'platform=linux/amd64' "$provenance"
+          grep -Fx "cuda_architectures=$CUDA_ARCHITECTURES" "$provenance"
+
+          wheel=$(find "$wheel_dir" -type f -name 'tensorrt_llm*.whl' -print)
+          if [[ $(printf '%s\n' "$wheel" | sed '/^$/d' | wc -l) -ne 1 ]]; then
+            echo "Expected exactly one TensorRT-LLM wheel" >&2
+            exit 1
+          fi
+          expected_sha=$(sed -n 's/^wheel_sha256=//p' "$provenance")
+          actual_sha=$(sha256sum "$wheel" | awk '{print $1}')
+          test "$actual_sha" = "$expected_sha"
+
+          artifact_context=.github/docker/wheel
+          rm -rf "$artifact_context"
+          mkdir -p "$artifact_context"
+          cp "$wheel" "$artifact_context/"
+          cp "$provenance" "$artifact_context/"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish content-addressed wheel carrier
+        id: wheel
+        uses: docker/build-push-action@v6
+        with:
+          context: .github/docker
+          file: .github/docker/Dockerfile.wide-ep-wheel-artifact
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.identity.outputs.wheel_image }}
+          build-args: |
+            CUDA_ARCHITECTURES=${{ env.CUDA_ARCHITECTURES }}
+            DEVEL_IMAGE_DIGEST=${{ needs.build-devel.outputs.devel_digest }}
+            SOURCE_SHA=${{ inputs.source_sha }}
+            TRT_LLM_VER=${{ needs.build-devel.outputs.version }}
+
+      - name: Assemble and publish release image without native compilation
+        id: runtime
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile.multi
+          target: release
+          platforms: linux/amd64
+          push: true
+          pull: true
+          tags: ${{ steps.identity.outputs.runtime_image }}
+          build-args: |
+            DEVEL_IMAGE=${{ needs.build-devel.outputs.devel_image }}@${{ needs.build-devel.outputs.devel_digest }}
+            WHEEL_IMAGE=${{ steps.identity.outputs.wheel_image }}@${{ steps.wheel.outputs.digest }}
+            GIT_COMMIT=${{ inputs.source_sha }}
+            TRT_LLM_VER=${{ needs.build-devel.outputs.version }}
+          labels: |
+            org.opencontainers.image.revision=${{ inputs.source_sha }}
+            org.opencontainers.image.source=https://github.com/NVIDIA/TensorRT-LLM
+            org.opencontainers.image.version=${{ needs.build-devel.outputs.version }}
+            com.nvidia.trtllm.cuda-architectures=${{ env.CUDA_ARCHITECTURES }}
+            com.nvidia.trtllm.devel-image-digest=${{ needs.build-devel.outputs.devel_digest }}
+            com.nvidia.trtllm.wheel-image-digest=${{ steps.wheel.outputs.digest }}
+            com.nvidia.trtllm.build-key=${{ steps.identity.outputs.build_key }}
+          cache-from: type=gha,scope=wide-ep-ft-runtime-sm90-amd64
+          cache-to: type=gha,mode=max,scope=wide-ep-ft-runtime-sm90-amd64
+
+      - name: Run no-GPU Stage 0 suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/wide-ep-ft-sm90-staged"
+          image='${{ steps.identity.outputs.runtime_image }}@${{ steps.runtime.outputs.digest }}'
+          docker pull "$image"
+          docker run --rm \
+            --entrypoint bash \
+            --volume "$GITHUB_WORKSPACE/tests:/workspace/tests:ro" \
+            --volume "$GITHUB_WORKSPACE/pyproject.toml:/workspace/pyproject.toml:ro" \
+            --volume "$artifact_dir:/artifacts" \
+            --workdir /workspace \
+            "$image" \
+            -lc 'set -euo pipefail
+              python3 -m pip install \
+                "pytest>=8.4,<9.1" \
+                pytest-asyncio \
+                pytest-env \
+                pytest-mock \
+                pytest-timeout==2.4.0 \
+                pyyaml
+              python3 -m pytest -q \
+                tests/unittest/llmapi/test_wide_ep_fault_tolerance_args.py \
+                tests/unittest/_torch/distributed/test_membership.py \
+                tests/unittest/_torch/pyexecutor/test_rank_failure_recovery.py \
+                tests/unittest/llmapi/test_node_supervisor.py \
+                tests/unittest/serve/test_fault_tolerance_health.py \
+                2>&1 | tee /artifacts/stage0.log'
+
+      - name: Record immutable provenance
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          artifact_dir="$RUNNER_TEMP/wide-ep-ft-sm90-staged"
+          mkdir -p "$artifact_dir"
+          {
+            echo "source_sha=${{ inputs.source_sha }}"
+            echo "source_ref=${{ inputs.source_ref }}"
+            echo "workflow_sha=${{ github.sha }}"
+            echo "workflow_run=https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            echo "build_key=${{ steps.identity.outputs.build_key }}"
+            echo "devel_image=${{ needs.build-devel.outputs.devel_image }}@${{ needs.build-devel.outputs.devel_digest }}"
+            echo "wheel_image=${{ steps.identity.outputs.wheel_image }}@${{ steps.wheel.outputs.digest }}"
+            echo "runtime_image=${{ steps.identity.outputs.runtime_image }}@${{ steps.runtime.outputs.digest }}"
+            echo "platform=linux/amd64"
+            echo "cuda_architectures=${CUDA_ARCHITECTURES}"
+            echo "modal_gpu=none"
+            echo "modal_attempt_timeout_seconds=16200"
+          } > "$artifact_dir/image-provenance.env"
+
+      - name: Upload logs and provenance
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: wide-ep-ft-sm90-staged-${{ needs.build-devel.outputs.short_sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/wide-ep-ft-sm90-staged
+          if-no-files-found: warn
+          retention-days: 30

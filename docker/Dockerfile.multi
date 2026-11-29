@@ -18,6 +18,7 @@ ARG TRITON_IMAGE=nvcr.io/nvidia/tritonserver
 ARG BASE_TAG=26.09-py3
 ARG TRITON_BASE_TAG=26.09-py3
 ARG DEVEL_IMAGE=devel
+ARG WHEEL_IMAGE=wheel
 # Tag of ${BASE_IMAGE} whose CUDA forward-compatibility driver (/usr/local/cuda-<ver>/compat)
 # replaces the base image's own; it must ship the same CUDA toolkit version as BASE_TAG. The
 # 26.09-py3 compat driver (615.71.09) runs the trtllm-gen context FMHA kernels ~10% slower on
@@ -214,13 +215,15 @@ RUN --mount=type=cache,target=/root/.cache/pip --mount=type=cache,target=${CCACH
     ARTIFACTORY_CREDENTIAL_ID=${ARTIFACTORY_CREDENTIAL_ID} \
     python3 ${BUILD_WHEEL_SCRIPT} "$@"
 
+FROM ${WHEEL_IMAGE} AS wheel_source
+
 FROM ${DEVEL_IMAGE} AS release
 
 ENV PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=upb
 
 WORKDIR /app/tensorrt_llm
 ARG GITHUB_MIRROR=""
-RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,from=wheel,source=/src/tensorrt_llm/build,target=/tmp/wheel \
+RUN --mount=type=cache,target=/root/.cache/pip --mount=type=bind,from=wheel_source,source=/src/tensorrt_llm/build,target=/tmp/wheel \
     if [ -n "$GITHUB_MIRROR" ]; then \
       export PIP_INDEX_URL="https://artifactory.pdx.nvidia.com/artifactory/api/pypi/pypi-remote/simple"; \
     fi && \
@@ -238,7 +241,7 @@ RUN --mount=type=bind,source=README.md,target=/mnt/ctx/README.md \
     --mount=type=bind,source=docs,target=/mnt/ctx/docs \
     --mount=type=bind,source=cpp/include,target=/mnt/ctx/include \
     --mount=type=bind,source=examples,target=/mnt/ctx/examples \
-    --mount=type=bind,from=wheel,source=/src/tensorrt_llm/build,target=/mnt/wheel \
+    --mount=type=bind,from=wheel_source,source=/src/tensorrt_llm/build,target=/mnt/wheel \
     # Copy build context files
     cp /mnt/ctx/README.md ./ && \
     cp -r /mnt/ctx/docs ./docs && \
