@@ -76,10 +76,17 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
-          sudo fallocate -l 8G /swapfile
-          sudo chmod 600 /swapfile
-          sudo mkswap /swapfile
-          sudo swapon /swapfile
+          swap_target_bytes=$((8 * 1024 * 1024 * 1024))
+          swap_bytes=$(free -b | awk '/^Swap:/{print $2}')
+          if (( swap_bytes < swap_target_bytes )); then
+            swap_add_bytes=$((swap_target_bytes - swap_bytes))
+            sudo fallocate -l "$swap_add_bytes" /mnt/wide-ep.swap
+            sudo chmod 600 /mnt/wide-ep.swap
+            sudo mkswap /mnt/wide-ep.swap
+            sudo swapon /mnt/wide-ep.swap
+          else
+            echo "Existing swap already meets the 8-GiB target"
+          fi
           docker system df
           df -h /
           free -h
