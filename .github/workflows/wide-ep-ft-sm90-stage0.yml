@@ -88,8 +88,13 @@ jobs:
         run: |
           set -euo pipefail
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc
+          sudo fallocate -l 8G /swapfile
+          sudo chmod 600 /swapfile
+          sudo mkswap /swapfile
+          sudo swapon /swapfile
           docker system df
           df -h /
+          free -h
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -123,7 +128,7 @@ jobs:
           pull: true
           tags: ${{ steps.source.outputs.image }}
           build-args: |
-            BUILD_WHEEL_ARGS=--clean --cuda_architectures ${{ env.CUDA_ARCHITECTURES }}
+            BUILD_WHEEL_ARGS=--clean --cuda_architectures ${{ env.CUDA_ARCHITECTURES }} --job_count 2
             GIT_COMMIT=${{ steps.source.outputs.sha }}
             TRT_LLM_VER=${{ steps.source.outputs.version }}
           labels: |
@@ -131,6 +136,7 @@ jobs:
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.version=${{ steps.source.outputs.version }}
             com.nvidia.trtllm.cuda-architectures=${{ env.CUDA_ARCHITECTURES }}
+            com.nvidia.trtllm.build-job-count=2
             com.nvidia.trtllm.base-image=${{ env.BASE_IMAGE }}:${{ env.BASE_TAG }}
             com.nvidia.trtllm.base-image-digest=${{ steps.base.outputs.digest }}
             com.nvidia.trtllm.workflow-sha=${{ github.sha }}
