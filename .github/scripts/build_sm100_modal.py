@@ -14,6 +14,7 @@ from pathlib import Path
 import modal
 
 SOURCE_SHA_RE = re.compile(r"[0-9a-f]{40}")
+SOURCE_REF_RE = re.compile(r"refs/pull/[1-9][0-9]*/head")
 IMAGE_RE = re.compile(r"ghcr\.io/[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._/-]*:[a-zA-Z0-9._-]+")
 
 
@@ -26,6 +27,7 @@ def required_environment(name: str) -> str:
 
 def main() -> int:
     source_sha = required_environment("SOURCE_SHA")
+    source_ref = required_environment("SOURCE_REF")
     image_name = required_environment("IMAGE_NAME")
     github_actor = required_environment("GITHUB_ACTOR")
     github_token = required_environment("GITHUB_TOKEN")
@@ -34,6 +36,8 @@ def main() -> int:
 
     if not SOURCE_SHA_RE.fullmatch(source_sha):
         raise SystemExit("SOURCE_SHA must be a full lowercase commit SHA")
+    if not SOURCE_REF_RE.fullmatch(source_ref):
+        raise SystemExit("SOURCE_REF must be a GitHub pull-request head ref")
     if not IMAGE_RE.fullmatch(image_name):
         raise SystemExit("IMAGE_NAME is not an expected GHCR image reference")
 
@@ -79,9 +83,13 @@ done
 
 printf '%s' "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
 
-git clone https://github.com/NVIDIA/TensorRT-LLM.git /workspace/TensorRT-LLM
+mkdir -p /workspace/TensorRT-LLM
 cd /workspace/TensorRT-LLM
-git checkout --detach "$SOURCE_SHA"
+git init
+git remote add origin https://github.com/NVIDIA/TensorRT-LLM.git
+git fetch --depth=1 origin "$SOURCE_REF"
+git checkout --detach FETCH_HEAD
+git lfs install --local
 git submodule sync --recursive
 git submodule update --init --recursive
 git lfs pull
@@ -172,6 +180,7 @@ docker run --rm \
             "CUDA_ARCHITECTURES": "100",
             "IMAGE_NAME": image_name,
             "SOURCE_SHA": source_sha,
+            "SOURCE_REF": source_ref,
             "SOURCE_URL": required_environment("SOURCE_URL"),
             "WORKFLOW_SHA": workflow_sha,
         },

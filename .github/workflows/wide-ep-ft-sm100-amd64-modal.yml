@@ -65,6 +65,7 @@ jobs:
           MODAL_BUILD_LOG: ${{ runner.temp }}/wide-ep-ft-sm100-amd64/modal-build.log
           MODAL_TOKEN_ID: ${{ secrets.MODAL_TOKEN_ID }}
           MODAL_TOKEN_SECRET: ${{ secrets.MODAL_TOKEN_SECRET }}
+          SOURCE_REF: refs/pull/22731/head
           SOURCE_SHA: ${{ steps.source.outputs.sha }}
           SOURCE_URL: https://github.com/${{ github.repository }}
           WORKFLOW_SHA: ${{ github.sha }}
