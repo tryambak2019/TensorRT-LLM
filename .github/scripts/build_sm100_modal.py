@@ -38,8 +38,8 @@ def main() -> int:
         raise SystemExit("IMAGE_NAME is not an expected GHCR image reference")
 
     app = modal.App.lookup("tensorrtllm-wide-ep-sm100-builds", create_if_missing=True)
-    image = modal.Image.from_registry("docker:27.5.1-dind").apk_install(
-        "bash", "coreutils", "git", "git-lfs", "python3"
+    image = modal.Image.from_registry("docker:27.5.1-dind").run_commands(
+        "apk add --no-cache bash coreutils git git-lfs python3"
     )
     secret = modal.Secret.from_dict(
         {
