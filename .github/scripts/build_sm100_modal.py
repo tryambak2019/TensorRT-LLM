@@ -51,6 +51,9 @@ def main() -> int:
     build_script = r"""
 set -euo pipefail
 
+export DOCKER_HOST=unix:///var/run/docker.sock
+export DOCKER_TLS_CERTDIR=
+unset DOCKER_TLS_VERIFY DOCKER_CERT_PATH
 dockerd --host=unix:///var/run/docker.sock --storage-driver=overlay2 >/tmp/dockerd.log 2>&1 &
 dockerd_pid=$!
 cleanup() {
